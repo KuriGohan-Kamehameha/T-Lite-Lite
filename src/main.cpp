@@ -96,36 +96,6 @@ static int smooth_move(int dst, int src) {
     return (dst == src) ? dst : ((dst + src + (src < dst ? 1 : 0)) >> 1);
 }
 
-enum class ui_orientation_t : uint8_t {
-    landscape_0,
-    landscape_180,
-    portrait_ccw,
-    portrait_cw,
-};
-
-static ui_orientation_t detect_orientation(float ax, float ay,
-                                           ui_orientation_t fallback) {
-    const float abs_ax = fabsf(ax);
-    const float abs_ay = fabsf(ay);
-    static constexpr float axis_hysteresis = 0.18f;
-    static constexpr float min_axis_tilt   = 0.52f;
-
-    // Ignore weak tilt angles to avoid rotation noise when mostly flat/upright.
-    if (abs_ax < min_axis_tilt && abs_ay < min_axis_tilt) {
-        return fallback;
-    }
-
-    if (abs_ax > (abs_ay + axis_hysteresis)) {
-        return (ax >= 0.0f) ? ui_orientation_t::landscape_0
-                            : ui_orientation_t::landscape_180;
-    }
-    if (abs_ay > (abs_ax + axis_hysteresis)) {
-        return (ay >= 0.0f) ? ui_orientation_t::portrait_ccw
-                            : ui_orientation_t::portrait_cw;
-    }
-    return fallback;
-}
-
 static bool compute_sidebar_on_right(const draw_param_t* param,
                                      bool landscape_inverted) {
     bool pref_bottom_right =
@@ -135,161 +105,7 @@ static bool compute_sidebar_on_right(const draw_param_t* param,
     return pref_bottom_right ^ landscape_inverted;
 }
 
-static bool apply_orientation(draw_param_t* param, ui_orientation_t orientation) {
-    bool changed = false;
 
-    // Keep canvas orientation fixed; only rotate text/numbers as needed.
-    uint8_t display_rotation = 1;
-    bool landscape_inverted  = param->landscape_inverted;
-    bool portrait_text_mode  = false;
-    int8_t portrait_rotation = 0;
-
-    switch (orientation) {
-        case ui_orientation_t::landscape_0:
-            landscape_inverted = false;
-            break;
-        case ui_orientation_t::landscape_180:
-            // Do not flip the whole screen at 180; invert only numeric text.
-            landscape_inverted = true;
-            break;
-        case ui_orientation_t::portrait_ccw:
-            portrait_text_mode  = true;
-            // Portrait text direction depends on current landscape base.
-            portrait_rotation   = landscape_inverted ? 1 : -1;
-            break;
-        case ui_orientation_t::portrait_cw:
-            portrait_text_mode  = true;
-            // Portrait text direction depends on current landscape base.
-            portrait_rotation   = landscape_inverted ? -1 : 1;
-            break;
-    }
-    bool sidebar_on_right = compute_sidebar_on_right(param, landscape_inverted);
-
-    if (param->display_rotation != display_rotation) {
-        param->display_rotation = display_rotation;
-        changed                 = true;
-    }
-    if (param->landscape_inverted != landscape_inverted) {
-        param->landscape_inverted = landscape_inverted;
-        changed                   = true;
-    }
-    if (param->sidebar_on_right != sidebar_on_right) {
-        param->sidebar_on_right = sidebar_on_right;
-        changed                 = true;
-    }
-    if (param->portrait_text_mode != portrait_text_mode) {
-        param->portrait_text_mode = portrait_text_mode;
-        changed                   = true;
-    }
-    if (param->portrait_text_rotation != portrait_rotation) {
-        param->portrait_text_rotation = portrait_rotation;
-        changed                       = true;
-    }
-    if (changed) {
-        ++param->modify_count;
-    }
-    return changed;
-}
-
-static void update_orientation_awareness(draw_param_t* param) {
-    static bool initialized                  = false;
-    static ui_orientation_t stable           = ui_orientation_t::landscape_0;
-    static ui_orientation_t candidate        = ui_orientation_t::landscape_0;
-    static uint8_t candidate_stable_count    = 0;
-    static uint32_t last_apply_ms            = 0;
-    static uint32_t next_orientation_read_ms = 0;
-    static float filtered_ax                 = 0.0f;
-    static float filtered_ay                 = 0.0f;
-    static float filtered_az                 = 1.0f;
-    static bool filter_initialized           = false;
-    auto clamp_menu_orientation = [param](ui_orientation_t orientation) {
-        if (!param->in_config_mode) {
-            return orientation;
-        }
-        if (orientation == ui_orientation_t::portrait_ccw ||
-            orientation == ui_orientation_t::portrait_cw) {
-            return (param->landscape_inverted)
-                       ? ui_orientation_t::landscape_180
-                       : ui_orientation_t::landscape_0;
-        }
-        return orientation;
-    };
-
-    const uint32_t now = millis();
-    if (now < next_orientation_read_ms) {
-        return;
-    }
-    next_orientation_read_ms = now + 80;
-
-    float ax;
-    float ay;
-    float az;
-    if (!M5.Imu.getAccel(&ax, &ay, &az)) {
-        return;
-    }
-
-    if (!filter_initialized) {
-        filtered_ax        = ax;
-        filtered_ay        = ay;
-        filtered_az        = az;
-        filter_initialized = true;
-    } else {
-        static constexpr float accel_alpha = 0.28f;
-        filtered_ax += (ax - filtered_ax) * accel_alpha;
-        filtered_ay += (ay - filtered_ay) * accel_alpha;
-        filtered_az += (az - filtered_az) * accel_alpha;
-    }
-
-    // Skip rotation updates while the unit is being shaken/moved quickly.
-    float g2 = filtered_ax * filtered_ax + filtered_ay * filtered_ay +
-               filtered_az * filtered_az;
-    if (g2 < 0.60f || g2 > 1.45f) {
-        return;
-    }
-
-    // Ignore face-up/face-down posture where X/Y tilt signal is unstable.
-    if (fabsf(filtered_az) > 0.88f) {
-        return;
-    }
-
-    if (!initialized) {
-        initialized = true;
-        stable = candidate = clamp_menu_orientation(
-            detect_orientation(filtered_ax, filtered_ay,
-                               ui_orientation_t::landscape_0));
-        apply_orientation(param, stable);
-        last_apply_ms = now;
-        return;
-    }
-
-    auto detected =
-        clamp_menu_orientation(detect_orientation(filtered_ax, filtered_ay, stable));
-    if (detected != candidate) {
-        candidate              = detected;
-        candidate_stable_count = 0;
-        return;
-    }
-    if (detected == stable) {
-        candidate_stable_count = 0;
-        return;
-    }
-    if (candidate_stable_count < 4) {
-        ++candidate_stable_count;
-        return;
-    }
-
-    // Holdoff reduces back-to-back flips when near orientation boundaries.
-    if ((now - last_apply_ms) < 500) {
-        return;
-    }
-
-    if (stable != detected) {
-        stable = detected;
-        apply_orientation(param, stable);
-        last_apply_ms         = now;
-        candidate_stable_count = 0;
-    }
-}
 
 static void datum_to_topleft(int32_t x, int32_t y, int32_t text_w, int32_t text_h,
                              textdatum_t datum, int32_t* out_x, int32_t* out_y) {
@@ -3166,7 +2982,7 @@ void drawTask(void*) {
             }
         }
 
-        update_orientation_awareness(&draw_param);
+        // StickC Plus SE has no IMU; keep the display in landscape.
 
         if (display.getRotation() != draw_param.display_rotation) {
             display.setRotation(draw_param.display_rotation);
@@ -3424,7 +3240,9 @@ void setup(void) {
         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), MALLOC_CAP_8BIT);
 
     display.setBrightness(32);
-    M5.begin();
+    auto m5cfg = M5.config();
+    m5cfg.internal_imu = false;  // StickC Plus SE has no accelerometer.
+    M5.begin(m5cfg);
     M5.BtnPWR.setHoldThresh(1024);
     display.setRotation(1);
     
